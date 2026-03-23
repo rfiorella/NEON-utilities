@@ -47,11 +47,8 @@ stackEddy <- function(filepath,
                       runLocal=FALSE,
                       progress=TRUE) {
   
-  # first check for rhdf5 package
-  if(!requireNamespace("rhdf5", quietly=T)) {
-    stop("Package rhdf5 is required for this function to work.
-         \nrhdf5 is a Bioconductor package. To install, use:\ninstall.packages('BiocManager')\nBiocManager::install('rhdf5')\n")
-  }
+  # check for an HDF5 backend (rhdf5 or h5lite)
+  .h5_backend()
   
   # also check for fasttime package, if used
   if(useFasttime & !requireNamespace("fasttime", quietly=T)) {
@@ -221,7 +218,7 @@ stackEddy <- function(filepath,
   # extract data from each file
   for(i in 1:length(files)) {
     
-    listObj <- base::try(rhdf5::h5ls(files[i]), silent=T)
+    listObj <- base::try(.h5_ls(files[i]), silent=T)
     
     if(inherits(listObj, "try-error")) {
       cat(paste("\n", paste(files[i], " could not be read.", sep="")))
@@ -289,8 +286,7 @@ stackEddy <- function(filepath,
     listDataName <- listDataName[ind]
     
     # add extracted data to the list
-    tableList[[i]] <- base::lapply(listDataName, rhdf5::h5read, 
-                                 file=files[i], read.attributes=T)
+    tableList[[i]] <- base::lapply(listDataName, function(nm) .h5_read(files[i], nm, read.attributes=TRUE))
     base::names(tableList[[i]]) <- substring(listDataName, 2, nchar(listDataName))
     
     if(isTRUE(progress)) {
@@ -594,7 +590,7 @@ stackEddy <- function(filepath,
   }
   
   # get one objDesc table and add it and variables table to list
-  objDesc <- base::try(rhdf5::h5read(files[1], name="//objDesc"), silent=T)
+  objDesc <- base::try(.h5_read(files[1], name="//objDesc"), silent=T)
   # if processing gets this far without failing, don't fail here, just return data without objDesc table
   if(inherits(objDesc, "try-error")) {
     objDesc <- NA

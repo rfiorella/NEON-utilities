@@ -23,6 +23,9 @@
 ##############################################################################################
 
 getAttributes <- function(fil, sit, type, valName) {
+
+  # check for an HDF5 backend (rhdf5 or h5lite)
+  .h5_backend()
   
   if(grepl("basic", fil)) {
     mnth <- regmatches(fil, regexpr("20[0-9]{2}-[0-9]{2}", fil))
@@ -40,7 +43,7 @@ getAttributes <- function(fil, sit, type, valName) {
     lev <- valName
   }
   
-  gAttr <- base::try(rhdf5::h5readAttributes(fil, name=lev), silent=T)
+  gAttr <- base::try(.h5_read_attributes(fil, name=lev), silent=T)
   
   if(inherits(gAttr, "try-error")) {
     gAttr <- data.frame(matrix(data=c(sit, mnth), ncol=2, nrow=1))

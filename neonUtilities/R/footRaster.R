@@ -38,11 +38,8 @@
 footRaster <- function(filepath,
                        progress=TRUE) {
   
-  # first check for rhdf5 package
-  if(!requireNamespace("rhdf5", quietly=T)) {
-    stop("Package rhdf5 is required for this function to work.
-         \nrhdf5 is a Bioconductor package. To install, use:\ninstall.packages('BiocManager')\nBiocManager::install('rhdf5')\n")
-  }
+  # check for an HDF5 backend (rhdf5 or h5lite)
+  .h5_backend()
   
   # also check for terra package
   if(!requireNamespace("terra", quietly=T)) {
@@ -132,7 +129,7 @@ footRaster <- function(filepath,
   # extract footprint data from each file
   for(i in 1:length(files)) {
     
-    listObj <- base::try(rhdf5::h5ls(files[i]), silent=T)
+    listObj <- base::try(.h5_ls(files[i]), silent=T)
     
     if(base::inherits(listObj, "try-error")) {
       stop(paste("\n", files[i], " could not be read.", sep=""))
@@ -161,8 +158,7 @@ footRaster <- function(filepath,
     listDataName <- listDataName[ind]
     
     # get footprints for each half hour
-    gridList[[i]] <- base::lapply(listDataName, rhdf5::h5read, 
-                                 file=files[i], read.attributes=T)
+    gridList[[i]] <- base::lapply(listDataName, function(nm) .h5_read(files[i], nm, read.attributes=TRUE))
     base::names(gridList[[i]]) <- substring(listDataName, 2, nchar(listDataName))
     
     # transpose: eddy4R transposes the data to make them compatible with Python and other systems; need to be transposed back in R
@@ -170,11 +166,11 @@ footRaster <- function(filepath,
     
     # get location data on first pass
     if(i==1) {
-      locAttr <- rhdf5::h5readAttributes(file=files[i], name=listObj$group[2])
+      locAttr <- .h5_read_attributes(file=files[i], name=listObj$group[2])
       
       # get grid cell dimensions
-      oriAttr <- rhdf5::h5read(file=files[i],
-                               name=paste(listDataObj$group[intersect(grep('/dp04/data/foot', 
+      oriAttr <- .h5_read(file=files[i],
+                               name=paste(listDataObj$group[intersect(grep('/dp04/data/foot',
                                                                            listDataObj$group),
                                                                       grep('stat',
                                                                            listDataObj$name))],
@@ -191,9 +187,9 @@ footRaster <- function(filepath,
     
     # after first pass, check for consistency
     if(i!=1) {
-      newAttr <- rhdf5::h5readAttributes(file=files[i], name=listObj$group[2])
-      newOri <- rhdf5::h5read(file=files[i],
-                               name=paste(listDataObj$group[intersect(grep('/dp04/data/foot', 
+      newAttr <- .h5_read_attributes(file=files[i], name=listObj$group[2])
+      newOri <- .h5_read(file=files[i],
+                               name=paste(listDataObj$group[intersect(grep('/dp04/data/foot',
                                                                            listDataObj$group),
                                                                       grep('stat',
                                                                            listDataObj$name))],
