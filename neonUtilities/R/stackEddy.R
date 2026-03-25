@@ -15,6 +15,7 @@
 #' @param useFasttime Should the fasttime package be used to convert time stamps to time format? Decreases stacking time but can introduce imprecision at the millisecond level. Defaults to false. [logical]
 #' @param runLocal Set to TRUE to omit any calls to the NEON API. Data are extracted and reformatted from local files, but citation and issue log are not retrieved. [logical]
 #' @param progress T or F: should progress bars be printed? Defaults to TRUE. [logical]
+#' @param nCores Number of cores to use for file-level parallelism during the data extraction step. Defaults to 1 (serial). Values greater than 1 use parallel::mclapply; progress bars are suppressed in parallel mode. Parallelism is not supported on Windows. [numeric]
 
 #' @details Given a filepath containing H5 files of DP4.00200.001 data, extracts variables, stacks data tables over time, and joins variables into a single table.
 #' For data product levels 2-4 (dp02, dp03, dp04), joins all available data, except for the flux footprint data in the expanded package.
@@ -38,14 +39,99 @@
 #     partially adapted from eddy4R.base::def.hdf5.extr() authored by David Durden
 ##############################################################################################
 
-stackEddy <- function(filepath, 
-                      level="dp04", 
-                      var=NA, 
+# Internal helper: extract all requested datasets from a single H5 file.
+# Returns a named list of data tables, or NULL if the file is unreadable or
+# contains no data meeting the level/var/avg criteria.
+.extract_one_file <- function(file, level, var, avg) {
+
+  listObj <- base::try(.h5_ls(file), silent = TRUE)
+  if (inherits(listObj, "try-error")) {
+    cat(paste0("\n", file, " could not be read."))
+    return(NULL)
+  }
+
+  listDataObj  <- listObj[listObj$otype == "H5I_DATASET", ]
+  listDataName <- paste(listDataObj$group, listDataObj$name, sep = "/")
+
+  # Parse /site/level/category/system/horvertmi/subsys from the group path
+  # (replaces tidyr::separate)
+  parts <- strsplit(listDataObj$group, "/", fixed = TRUE)
+  listObjSpl <- listDataObj[, setdiff(names(listDataObj), "group"), drop = FALSE]
+  listObjSpl$site      <- vapply(parts, function(x) if (length(x) >= 2) x[2] else NA_character_, "")
+  listObjSpl$level     <- vapply(parts, function(x) if (length(x) >= 3) x[3] else NA_character_, "")
+  listObjSpl$category  <- vapply(parts, function(x) if (length(x) >= 4) x[4] else NA_character_, "")
+  listObjSpl$system    <- vapply(parts, function(x) if (length(x) >= 5) x[5] else NA_character_, "")
+  listObjSpl$horvertmi <- vapply(parts, function(x) if (length(x) >= 6) x[6] else NA_character_, "")
+  listObjSpl$subsys    <- vapply(parts, function(x) if (length(x) >= 7) x[7] else NA_character_, "")
+
+  # Filter by level
+  levelInd <- grep(level, listDataName)
+
+  # Filter by variable
+  if (level != "dp04" & level != "dp03" & level != "dp02" & !all(is.na(var))) {
+    if (length(which(listObjSpl$system %in% var)) > 0) {
+      if (length(which(listDataObj$name %in% var)) > 0) {
+        varInd <- base::intersect(which(listDataObj$name %in% var),
+                                  which(listObjSpl$system %in% var))
+      } else {
+        varInd <- which(listObjSpl$system %in% var)
+      }
+    } else {
+      if (length(which(listDataObj$name %in% var)) > 0) {
+        varInd <- which(listObjSpl$name %in% var)
+      } else {
+        stop(paste("No data found for variables ", paste(var, collapse = " "), sep = ""))
+      }
+    }
+  } else {
+    varInd <- seq_along(listDataName)
+  }
+
+  # Filter by averaging interval
+  if (level != "dp04" & level != "dp03" & level != "dp02" & !is.na(avg)) {
+    avgInd <- grep(paste(avg, "m", sep = ""), listDataName)
+  } else {
+    if (level == "dp01") {
+      stop("If level=='dp01', avg is a required input.")
+    } else {
+      avgInd <- seq_along(listDataName)
+    }
+  }
+
+  # Exclude footprint grid data from expanded packages
+  if (length(grep("foot/grid", listDataName)) > 0) {
+    gridInd <- grep("foot/grid", listDataName, invert = TRUE)
+  } else {
+    gridInd <- seq_along(listDataName)
+  }
+
+  ind <- intersect(intersect(levelInd, intersect(varInd, avgInd)), gridInd)
+
+  if (length(ind) == 0) {
+    message(paste0("There are no data meeting the criteria level ", level,
+                   " in file ", file))
+    return(NULL)
+  }
+
+  listDataName <- listDataName[ind]
+
+  # Batch-read all datasets from this file (one file-open for h5lite)
+  result <- .h5_read_batch(file, listDataName, read.attributes = TRUE)
+  names(result) <- substring(listDataName, 2, nchar(listDataName))
+  result
+}
+
+##############################################################################################
+
+stackEddy <- function(filepath,
+                      level="dp04",
+                      var=NA,
                       avg=NA,
                       metadata=FALSE,
                       useFasttime=FALSE,
                       runLocal=FALSE,
-                      progress=TRUE) {
+                      progress=TRUE,
+                      nCores=1) {
   
   # check for an HDF5 backend (rhdf5 or h5lite)
   .h5_backend()
@@ -204,105 +290,37 @@ stackEddy <- function(filepath,
     message("For the basic package, attribute metadata are the values from the beginning of the month. To get attributes for each day, use the expanded package.")
   }
   
-  # make empty, named list for the data tables
-  tableList <- vector("list", length(files))
-  names(tableList) <- substring(basename(files), 1, nchar(basename(files))-3)
-  
-  # set up progress bar
-  if(isTRUE(progress)) {
+  # file basenames used for tableList names
+  fileNames <- substring(basename(files), 1, nchar(basename(files))-3)
+
+  # extract data from each file
+  if(isTRUE(progress) && nCores == 1) {
     message(paste0("Extracting data"))
     pb <- utils::txtProgressBar(style=3)
     utils::setTxtProgressBar(pb, 0)
   }
 
-  # extract data from each file
-  for(i in 1:length(files)) {
-    
-    listObj <- base::try(.h5_ls(files[i]), silent=T)
-    
-    if(inherits(listObj, "try-error")) {
-      cat(paste("\n", paste(files[i], " could not be read.", sep="")))
-      next
+  if(nCores > 1) {
+    rawList <- parallel::mclapply(seq_along(files), function(i) {
+      .extract_one_file(files[i], level, var, avg)
+    }, mc.cores = min(nCores, length(files)))
+  } else {
+    rawList <- vector("list", length(files))
+    for(i in seq_along(files)) {
+      rawList[[i]] <- .extract_one_file(files[i], level, var, avg)
+      if(isTRUE(progress)) utils::setTxtProgressBar(pb, i/length(files))
     }
-    
-    listDataObj <- listObj[listObj$otype == "H5I_DATASET",]
-    listDataName <- base::paste(listDataObj$group, listDataObj$name, sep = "/")
-    listObjSpl <- tidyr::separate(listDataObj, col="group", 
-                                  into=c(NA, "site", "level", "category", "system", 
-                                         "horvertmi", "subsys"), 
-                                  sep="/", fill="right")
-    
-    # filter by variable/level selections
-    levelInd <- grep(level, listDataName)
-    
-    if(level!="dp04" & level!="dp03" & level!="dp02" & !all(is.na(var))) {
-      if(length(which(listObjSpl$system %in% var))>0) {
-        if(length(which(listDataObj$name %in% var))>0) {
-          varInd <- base::intersect(which(listDataObj$name %in% var), 
-                                    which(listObjSpl$system %in% var))
-        } else {
-          varInd <- which(listObjSpl$system %in% var)
-        }
-      } else {
-        if(length(which(listDataObj$name %in% var))>0) {
-          varInd <- which(listObjSpl$name %in% var)
-        } else {
-          stop(paste("No data found for variables ", paste(var, collapse=" "), sep=""))
-        }
-      }
-      
-    } else {
-      varInd <- 1:length(listDataName)
-    }
-    if(level!="dp04" & level!="dp03" & level!="dp02" & !is.na(avg)) {
-      avgInd <- grep(paste(avg, "m", sep=""), listDataName)
-    } else {
-      if(level=="dp01") {
-        stop("If level=='dp01', avg is a required input.")
-      } else {
-        avgInd <- 1:length(listDataName)
-      }
-    }
-    
-    # exclude footprint grid data from expanded packages
-    if(length(grep("foot/grid", listDataName))>0) {
-      gridInd <- grep("foot/grid", listDataName, invert=T)
-    } else {
-      gridInd <- 1:length(listDataName)
-    }
-    
-    # index that includes all filtering criteria
-    ind <- intersect(intersect(levelInd, intersect(varInd, avgInd)), gridInd)
-    
-    # check that you haven't filtered to nothing
-    if(length(ind)==0) {
-      message(paste("There are no data meeting the criteria level ", level, 
-                 ", averaging interval ", avg, ", and variables ", 
-                 paste(var, collapse=" "), " in file ", files[i], sep=""))
-      names(tableList)[i] <- paste("skip", i, sep="")
-      next
-    }
-    
-    listDataName <- listDataName[ind]
-    
-    # add extracted data to the list
-    tableList[[i]] <- base::lapply(listDataName, function(nm) .h5_read(files[i], nm, read.attributes=TRUE))
-    base::names(tableList[[i]]) <- substring(listDataName, 2, nchar(listDataName))
-    
-    if(isTRUE(progress)) {
-      utils::setTxtProgressBar(pb, i/length(files))
-    }
-    
   }
-  if(isTRUE(progress)) {
+
+  if(isTRUE(progress) && nCores == 1) {
     close(pb)
   }
-  
-  # remove skipped files from table list
-  if(any(grepl(pattern="skip", x=names(tableList)))) {
-    tableList <- tableList[-grep(pattern="skip", x=names(tableList))]
-  }
-  
+
+  # drop files that returned no data
+  valid <- !vapply(rawList, is.null, logical(1))
+  tableList <- rawList[valid]
+  names(tableList) <- fileNames[valid]
+
   # check for no data left
   if(length(tableList)==0) {
     stop("No data met requested criteria in any file.")
@@ -369,16 +387,17 @@ stackEddy <- function(filepath,
         mergTabl <- timeStampSet(tbsub)
         
         # rename and merge
+        data.table::setDT(mergTabl)
+        data.table::setkeyv(mergTabl, "timeBgn")
         for(ib in 1:length(tbsub)) {
-          names(tbsub[[ib]])[grep("timeBgn|timeEnd", names(tbsub[[ib]]), invert=TRUE)] <-
-            paste(nmsub[ib], names(tbsub[[ib]])[grep("timeBgn|timeEnd", names(tbsub[[ib]]), invert=TRUE)],
-                  sep=".")
-          
-          tbsub[[ib]] <- data.table::as.data.table(tbsub[[ib]][,-which(names(tbsub[[ib]])=="timeEnd")])
-          
-          mergTabl <- base::merge(mergTabl, 
-                                  tbsub[[ib]],
-                                  by="timeBgn", all.x=T, all.y=F)
+          nontm <- grep("timeBgn|timeEnd", names(tbsub[[ib]]), invert=TRUE)
+          names(tbsub[[ib]])[nontm] <-
+            paste(nmsub[ib], names(tbsub[[ib]])[nontm], sep=".")
+
+          dt <- data.table::as.data.table(tbsub[[ib]][, -which(names(tbsub[[ib]]) == "timeEnd")])
+          data.table::setkeyv(dt, "timeBgn")
+          mergTabl <- merge(mergTabl, dt, by="timeBgn", all.x=TRUE, all.y=FALSE)
+          data.table::setkeyv(mergTabl, "timeBgn")
         }
         
         mergTableList[[tb]][[si]] <- mergTabl
@@ -395,16 +414,17 @@ stackEddy <- function(filepath,
       nmsub <- paste(namesSpl$X3, namesSpl$X4, namesSpl$X5, sep=".")
       
       # rename and merge
+      data.table::setDT(mergTabl)
+      data.table::setkeyv(mergTabl, "timeBgn")
       for(ibl in 1:length(tbsub)) {
-        names(tbsub[[ibl]])[grep("timeBgn|timeEnd", names(tbsub[[ibl]]), invert=TRUE)] <-
-          paste(nmsub[ibl], names(tbsub[[ibl]])[grep("timeBgn|timeEnd", names(tbsub[[ibl]]), invert=TRUE)],
-                sep=".")
-        
-        tbsub[[ibl]] <- data.table::as.data.table(tbsub[[ibl]][,-which(names(tbsub[[ibl]])=="timeEnd")])
-        
-        mergTabl <- base::merge(mergTabl, 
-                                tbsub[[ibl]],
-                                by="timeBgn", all.x=T, all.y=F)
+        nontm <- grep("timeBgn|timeEnd", names(tbsub[[ibl]]), invert=TRUE)
+        names(tbsub[[ibl]])[nontm] <-
+          paste(nmsub[ibl], names(tbsub[[ibl]])[nontm], sep=".")
+
+        dt <- data.table::as.data.table(tbsub[[ibl]][, -which(names(tbsub[[ibl]]) == "timeEnd")])
+        data.table::setkeyv(dt, "timeBgn")
+        mergTabl <- merge(mergTabl, dt, by="timeBgn", all.x=TRUE, all.y=FALSE)
+        data.table::setkeyv(mergTabl, "timeBgn")
       }
       
       mergTableList[[tb]] <- mergTabl
@@ -425,11 +445,13 @@ stackEddy <- function(filepath,
     for(ni in 1:length(mergTableList)) {
       for(mi in 1:length(mergTableList[[ni]])) {
 
-        # get indices from table names
-        verSpl <- tidyr::separate_wider_delim(data.frame(x=names(mergTableList[[ni]])[mi]), 
-                                              cols="x",
-                                              delim="_", names=c("hor", "ver", "tmi"),
-                                              too_few="align_end")
+        # get indices from table names (replaces tidyr::separate_wider_delim,
+        # too_few="align_end" means right-align: shorter strings get NA on left)
+        xparts <- strsplit(names(mergTableList[[ni]])[mi], "_", fixed=TRUE)[[1]]
+        nxp <- length(xparts)
+        verSpl <- list(hor = if(nxp >= 3) xparts[nxp-2] else NA_character_,
+                       ver = if(nxp >= 2) xparts[nxp-1] else NA_character_,
+                       tmi = if(nxp >= 1) xparts[nxp]   else NA_character_)
         
         # append columns with indices
         verticalPosition <- rep(verSpl$ver, nrow(mergTableList[[ni]][[mi]]))

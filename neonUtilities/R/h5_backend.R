@@ -90,6 +90,35 @@
   data
 }
 
+# ---- batch read helper ------------------------------------------------------
+
+# Read multiple datasets from one file, opening the file handle only once.
+# For h5lite this is a meaningful I/O win; for rhdf5 it delegates to .h5_read().
+.h5_read_batch <- function(file, names, read.attributes = FALSE) {
+  backend <- .h5_backend()
+
+  if (backend == "h5lite") {
+    h <- h5lite::h5_open(file)
+    on.exit(h$close(), add = TRUE)
+    lapply(names, function(nm) {
+      obj <- h$read(nm)
+      if (read.attributes) {
+        anames <- base::try(h$attr_names(nm), silent = TRUE)
+        if (!inherits(anames, "try-error") && length(anames) > 0) {
+          for (a in anames) {
+            aval <- base::try(h$read(nm, attr = a), silent = TRUE)
+            if (!inherits(aval, "try-error")) attr(obj, a) <- aval
+          }
+        }
+      }
+      obj
+    })
+  } else {
+    # rhdf5: no persistent high-level handle; per-call reads (rhdf5 caches internally)
+    lapply(names, function(nm) .h5_read(file, nm, read.attributes = read.attributes))
+  }
+}
+
 # ---- h5readAttributes shim --------------------------------------------------
 
 .h5_read_attributes <- function(file, name) {

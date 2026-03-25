@@ -39,15 +39,25 @@ getVarsEddy <- function(filepath) {
     }
     
   listDataObj <- listObj[listObj$otype == "H5I_DATASET",]
-  
-  listObjSpl <- tidyr::separate(listDataObj, col="group", 
-                         into=c(NA, "site", "level", "category", "system", 
-                                "horvertmi", "subsys"), 
-                         sep="/", fill="right")
-  listObjSpl <- tidyr::separate(listObjSpl, col="horvertmi", 
-                                into=c("hor", "ver", "tmi"), 
-                                sep="_", fill="left")
-  listObjSpl$oth[which(is.na(suppressWarnings(as.numeric(listObjSpl$ver))))] <- 
+
+  # Parse group paths into component columns (replaces tidyr::separate)
+  parts <- strsplit(listDataObj$group, "/", fixed=TRUE)
+  listObjSpl <- listDataObj[, setdiff(names(listDataObj), "group"), drop=FALSE]
+  listObjSpl$site      <- vapply(parts, function(x) if(length(x)>=2) x[2] else NA_character_, "")
+  listObjSpl$level     <- vapply(parts, function(x) if(length(x)>=3) x[3] else NA_character_, "")
+  listObjSpl$category  <- vapply(parts, function(x) if(length(x)>=4) x[4] else NA_character_, "")
+  listObjSpl$system    <- vapply(parts, function(x) if(length(x)>=5) x[5] else NA_character_, "")
+  listObjSpl$horvertmi <- vapply(parts, function(x) if(length(x)>=6) x[6] else NA_character_, "")
+  listObjSpl$subsys    <- vapply(parts, function(x) if(length(x)>=7) x[7] else NA_character_, "")
+
+  # Split horvertmi into hor/ver/tmi, fill="left" means right-align
+  hvparts <- strsplit(listObjSpl$horvertmi, "_", fixed=TRUE)
+  nhvp <- vapply(hvparts, length, integer(1))
+  listObjSpl$hor <- vapply(hvparts, function(x) if(length(x)>=3) x[length(x)-2] else NA_character_, "")
+  listObjSpl$ver <- vapply(hvparts, function(x) if(length(x)>=2) x[length(x)-1] else NA_character_, "")
+  listObjSpl$tmi <- vapply(hvparts, function(x) if(length(x)>=1) x[length(x)]   else NA_character_, "")
+  listObjSpl$oth <- NA_character_
+  listObjSpl$oth[which(is.na(suppressWarnings(as.numeric(listObjSpl$ver))))] <-
     listObjSpl$ver[which(is.na(suppressWarnings(as.numeric(listObjSpl$ver))))]
   listObjSpl$ver[which(is.na(suppressWarnings(as.numeric(listObjSpl$ver))))] <- NA
   

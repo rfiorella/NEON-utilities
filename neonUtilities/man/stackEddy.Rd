@@ -12,7 +12,8 @@ stackEddy(
   metadata = FALSE,
   useFasttime = FALSE,
   runLocal = FALSE,
-  progress = TRUE
+  progress = TRUE,
+  nCores = 1
 )
 }
 \arguments{
@@ -31,6 +32,8 @@ stackEddy(
 \item{runLocal}{Set to TRUE to omit any calls to the NEON API. Data are extracted and reformatted from local files, but citation and issue log are not retrieved. [logical]}
 
 \item{progress}{T or F: should progress bars be printed? Defaults to TRUE. [logical]}
+
+\item{nCores}{Number of cores to use for file-level parallelism during the data extraction step. Defaults to 1 (serial). Values greater than 1 use parallel::mclapply; progress bars are suppressed in parallel mode. Parallelism is not supported on Windows. [numeric]}
 }
 \value{
 A named list of data frames. One data frame per site, plus one data frame containing the metadata (objDesc) table and one data frame containing units for each variable (variables).
